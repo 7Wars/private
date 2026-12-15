@@ -1,5 +1,3 @@
 {
-  "expired": {
-    "test": { "userid": 1, "role": "Guest" },
-  }
+  "expired": {}
 }
