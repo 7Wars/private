@@ -1,6 +1,7 @@
 {
   "keys": {
     "Guest": { "userid": 1, "role": "Guest" },
+    "VOLT-2EBWIDWQB3": { "userid": 12199106421, "role": "Member" },
     "VOLT-0001": { "userid": 2495820982, "role": "Developer" },
   }
 }
