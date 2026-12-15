@@ -1,5 +1,6 @@
 {
   "keys": {
+    "Guest": { "userid": 1, "role": "Guest" },
     "VOLT-0001": { "userid": 2495820982, "role": "Developer" },
   }
 }
