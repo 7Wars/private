@@ -32,6 +32,11 @@ local savedMenuKey
 local gameDisplayName
 local restoreActions = {}
 
+local constraintOriginals = {}
+local constraintList = {}
+local constraintLastScan = 0
+local constraintLastRatio = 1
+
 local function getOption(name)
 	return showOff.Options[name]:Get()
 end
@@ -329,6 +334,64 @@ local function createMark(parent, logoAsset, properties)
 	}
 end
 
+-- UITextSizeConstraint caps are measured in absolute pixels and ignore the
+-- UIScale zoom, so TextScaled labels (module names) stayed at ~13px while the
+-- rest of the panel was magnified. Scale the caps together with the camera.
+local function setConstraint(constraint, original, ratio)
+	local maxSize = math.clamp(original.Max * ratio, 1, 100)
+	local minSize = math.clamp(original.Min * ratio, 1, maxSize)
+	pcall(function()
+		if ratio >= 1 then
+			constraint.MaxTextSize = maxSize
+			constraint.MinTextSize = minSize
+		else
+			constraint.MinTextSize = minSize
+			constraint.MaxTextSize = maxSize
+		end
+	end)
+end
+
+local function syncTextConstraints(ratio)
+	local rescanned = false
+	if os.clock() - constraintLastScan > 0.4 then
+		constraintLastScan = os.clock()
+		for _, descendant in ipairs(Volt._root:GetDescendants()) do
+			if descendant:IsA("UITextSizeConstraint") and not constraintOriginals[descendant] then
+				constraintOriginals[descendant] = {Max = descendant.MaxTextSize, Min = descendant.MinTextSize}
+				table.insert(constraintList, descendant)
+				rescanned = true
+			end
+		end
+	end
+	if not rescanned and math.abs(ratio - constraintLastRatio) < 0.0005 then
+		return
+	end
+	constraintLastRatio = ratio
+	for index = #constraintList, 1, -1 do
+		local constraint = constraintList[index]
+		local original = constraintOriginals[constraint]
+		if not constraint.Parent or not original then
+			constraintOriginals[constraint] = nil
+			table.remove(constraintList, index)
+		else
+			setConstraint(constraint, original, ratio)
+		end
+	end
+end
+
+local function resetTextConstraints()
+	for _, constraint in ipairs(constraintList) do
+		local original = constraintOriginals[constraint]
+		if original and constraint.Parent then
+			setConstraint(constraint, original, 1)
+		end
+	end
+	table.clear(constraintOriginals)
+	table.clear(constraintList)
+	constraintLastRatio = 1
+	constraintLastScan = 0
+end
+
 local function applyCamera()
 	if not zoomState then
 		return
@@ -339,10 +402,12 @@ local function applyCamera()
 		viewport.X / 2 - zoomState.FocusX * zoomState.Scale,
 		viewport.Y / 2 - zoomState.FocusY * zoomState.Scale
 	)
+	syncTextConstraints(zoomState.Scale / math.max(zoomState.Base or 1, 0.01))
 end
 
 local function restoreCamera()
 	zoomState = nil
+	resetTextConstraints()
 	Volt._root.Position = UDim2.new()
 	Volt:_applyScale()
 end
@@ -1099,7 +1164,7 @@ local function runShow(token)
 	local baseScale = Volt:_effectiveScale()
 	local centerX = viewport.X / (2 * baseScale)
 	local centerY = viewport.Y / (2 * baseScale)
-	zoomState = {Scale = baseScale, FocusX = centerX, FocusY = centerY}
+	zoomState = {Scale = baseScale, Base = baseScale, FocusX = centerX, FocusY = centerY}
 
 	createOverlay(#tostring(totalModules))
 	blockInput(true)
@@ -1252,7 +1317,7 @@ local function finish(token)
 end
 
 showOff = tab:CreateModule({
-	Name = "ShowOff2",
+	Name = "ShowOff3",
 	Description = "Cinematic VOLT showcase. Press Backspace to stop it",
 	Default = false,
 	HideFromArraylist = true,
