@@ -334,9 +334,6 @@ local function createMark(parent, logoAsset, properties)
 	}
 end
 
--- UITextSizeConstraint caps are measured in absolute pixels and ignore the
--- UIScale zoom, so TextScaled labels (module names) stayed at ~13px while the
--- rest of the panel was magnified. Scale the caps together with the camera.
 local function setConstraint(constraint, original, ratio)
 	local maxSize = math.clamp(original.Max * ratio, 1, 100)
 	local minSize = math.clamp(original.Min * ratio, 1, maxSize)
