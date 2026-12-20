@@ -2,6 +2,8 @@ local core, tab = ...
 
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
 
 local Volt = core.Volt
 local Window = core.Window
@@ -15,12 +17,19 @@ local EaseInOut = Enum.EasingDirection.InOut
 local White = Color3.new(1, 1, 1)
 local Black = Color3.new(0, 0, 0)
 
+local BlockActionName = "VoltShowOffBlock"
+local HubPageOrder = {"Account", "Profiles", "Friends", "Blacklist", "Legit", "Overlays", "Settings"}
+local ParticleCount = 28
+local LineWidth = 380
+
 local showOff
 local sessionToken = 0
 local overlay
 local zoomState
 local hubOpened = false
 local savedNotificationsEnabled
+local savedMenuKey
+local gameDisplayName
 local restoreActions = {}
 
 local function getOption(name)
@@ -92,6 +101,57 @@ local function spacedText(text)
 	return (string.gsub(text, "(.)", "%1 ")):sub(1, -2)
 end
 
+local function escapeRichText(text)
+	text = text:gsub("&", "&amp;")
+	text = text:gsub("<", "&lt;")
+	text = text:gsub(">", "&gt;")
+	return text
+end
+
+local function cleanName(raw)
+	local name = tostring(raw or "")
+	name = name:gsub("%b[]", "")
+	name = name:gsub("[\240-\247][\128-\191]*", "")
+	name = name:gsub("%s+", " ")
+	name = name:gsub("^%s+", "")
+	name = name:gsub("%s+$", "")
+	return name
+end
+
+local function getGameName()
+	if gameDisplayName then
+		return gameDisplayName
+	end
+	local name = ""
+	if core.Supported and core.GameRoot then
+		local leaf = tostring(core.GameRoot):match("([^/\\]+)$") or ""
+		leaf = leaf:gsub("%s*%(.-%)%s*$", "")
+		name = cleanName(leaf)
+	end
+	if name == "" then
+		name = cleanName(core.GameName or game.Name)
+	end
+	if name == "" then
+		name = "this game"
+	end
+	gameDisplayName = name
+	return name
+end
+
+local function getThemeColors()
+	local primary = Volt.Accent
+	if Volt.Rainbow then
+		primary = Color3.fromHSV((os.clock() / math.max(Volt.RainbowSpeed or 3, 0.1)) % 1, 0.7, 1)
+	end
+	local secondary
+	if Volt.Gradient and Volt.GradientColor then
+		secondary = Volt.GradientColor
+	else
+		secondary = primary:Lerp(White, 0.5)
+	end
+	return primary, secondary
+end
+
 local function makeLabel(parent, properties)
 	local label = Instance.new("TextLabel")
 	label.BackgroundTransparency = 1
@@ -115,13 +175,170 @@ local function makeStroke(parent, thickness, transparency, color)
 	return stroke
 end
 
+local function makeFrame(parent, properties)
+	local frame = Instance.new("Frame")
+	frame.BackgroundTransparency = 1
+	frame.BorderSizePixel = 0
+	for name, value in pairs(properties) do
+		frame[name] = value
+	end
+	frame.Parent = parent
+	return frame
+end
+
+local function makeGradient(parent, rotation, keypoints)
+	local gradient = Instance.new("UIGradient")
+	gradient.Rotation = rotation
+	local sequence = {}
+	for _, keypoint in ipairs(keypoints) do
+		table.insert(sequence, NumberSequenceKeypoint.new(keypoint[1], keypoint[2]))
+	end
+	gradient.Transparency = NumberSequence.new(sequence)
+	gradient.Parent = parent
+	return gradient
+end
+
+local function setLayerColor(object, color)
+	if object:IsA("ImageLabel") then
+		object.ImageColor3 = color
+	else
+		object.TextColor3 = color
+	end
+end
+
+local function setLayerTransparency(object, transparency)
+	if object:IsA("ImageLabel") then
+		object.ImageTransparency = transparency
+	else
+		object.TextTransparency = transparency
+	end
+end
+
+local function createOdometer(parent, digitCount, textSize, properties)
+	local cellWidth = math.floor(textSize * 0.64)
+	local cellHeight = math.floor(textSize * 1.1)
+	local group = Instance.new("CanvasGroup")
+	group.BackgroundTransparency = 1
+	group.BorderSizePixel = 0
+	group.AnchorPoint = Vector2.new(0.5, 0.5)
+	group.Size = UDim2.fromOffset(digitCount * cellWidth, cellHeight)
+	for name, value in pairs(properties) do
+		group[name] = value
+	end
+	group.Parent = parent
+	makeGradient(group, 90, {{0, 1}, {0.1, 0}, {0.9, 0}, {1, 1}})
+
+	local odometer = {
+		Group = group,
+		Columns = {},
+		Labels = {},
+		CellHeight = cellHeight,
+	}
+
+	for placeIndex = 1, digitCount do
+		local column = makeFrame(group, {
+			ClipsDescendants = true,
+			Size = UDim2.fromOffset(cellWidth, cellHeight),
+			Position = UDim2.fromOffset((digitCount - placeIndex) * cellWidth, 0),
+		})
+		local strip = makeFrame(column, {
+			Size = UDim2.fromOffset(cellWidth, cellHeight * 11),
+		})
+		for digit = 0, 10 do
+			local label = makeLabel(strip, {
+				Position = UDim2.fromOffset(0, digit * cellHeight),
+				Size = UDim2.fromOffset(cellWidth, cellHeight),
+				Text = tostring(digit % 10),
+				TextSize = textSize,
+				ZIndex = properties.ZIndex or 1,
+			})
+			table.insert(odometer.Labels, label)
+		end
+		odometer.Columns[placeIndex] = {Frame = column, Strip = strip}
+	end
+
+	function odometer:Set(value)
+		value = math.max(value, 0)
+		for placeIndex, column in ipairs(self.Columns) do
+			local unit = 10 ^ (placeIndex - 1)
+			local shifted = value / unit
+			local base = math.floor(shifted)
+			local position
+			if placeIndex == 1 then
+				position = shifted % 10
+			else
+				local roll = math.clamp((shifted - base - 0.85) / 0.15, 0, 1)
+				position = (base % 10) + roll
+			end
+			column.Strip.Position = UDim2.fromOffset(0, -position * self.CellHeight)
+			column.Frame.Visible = placeIndex == 1 or value >= unit
+		end
+	end
+
+	return odometer
+end
+
+local function createMark(parent, logoAsset, properties)
+	local frame = makeFrame(parent, properties)
+	frame.AnchorPoint = Vector2.new(0.5, 0.5)
+
+	local function createLayer(scale, zIndex)
+		local object
+		if logoAsset then
+			object = Instance.new("ImageLabel")
+			object.Image = logoAsset
+			object.ScaleType = Enum.ScaleType.Fit
+		else
+			object = Instance.new("TextLabel")
+			object.Text = "VOLT"
+			object.TextScaled = true
+			object.Font = Volt.Theme.FontBold
+		end
+		object.BackgroundTransparency = 1
+		object.BorderSizePixel = 0
+		object.AnchorPoint = Vector2.new(0.5, 0.5)
+		object.Position = UDim2.fromScale(0.5, 0.5)
+		object.Size = UDim2.fromScale(scale, scale)
+		object.ZIndex = zIndex
+		object.Parent = frame
+		return object
+	end
+
+	local glowOuter = createLayer(1.16, 1011)
+	local glow = createLayer(1.07, 1012)
+	local base = createLayer(1, 1013)
+	local shine = createLayer(1, 1014)
+
+	setLayerColor(base, White)
+	setLayerColor(shine, White)
+
+	local baseGradient = Instance.new("UIGradient")
+	baseGradient.Rotation = 20
+	baseGradient.Parent = base
+
+	local shineGradient = makeGradient(shine, 18, {{0, 1}, {0.42, 1}, {0.5, 0}, {0.58, 1}, {1, 1}})
+	shineGradient.Offset = Vector2.new(-1.3, 0)
+
+	return {
+		Frame = frame,
+		GlowOuter = glowOuter,
+		Glow = glow,
+		Base = base,
+		BaseGradient = baseGradient,
+		ShineGradient = shineGradient,
+	}
+end
+
 local function applyCamera()
 	if not zoomState then
 		return
 	end
+	local viewport = getViewport()
 	Volt._scaleObj.Scale = zoomState.Scale
-	Volt._root.Size = UDim2.fromScale(1 / zoomState.Scale, 1 / zoomState.Scale)
-	Volt._root.Position = UDim2.fromOffset(zoomState.X, zoomState.Y)
+	Volt._root.Position = UDim2.fromOffset(
+		viewport.X / 2 - zoomState.FocusX * zoomState.Scale,
+		viewport.Y / 2 - zoomState.FocusY * zoomState.Scale
+	)
 end
 
 local function restoreCamera()
@@ -131,17 +348,14 @@ local function restoreCamera()
 end
 
 local function zoomTo(token, focusX, focusY, targetScale, seconds, style, direction)
-	local viewport = getViewport()
-	local startScale, startX, startY = zoomState.Scale, zoomState.X, zoomState.Y
-	local targetX = viewport.X / 2 - focusX * targetScale
-	local targetY = viewport.Y / 2 - focusY * targetScale
+	local startScale, startX, startY = zoomState.Scale, zoomState.FocusX, zoomState.FocusY
 	return animate(token, seconds, style or Quint, direction or EaseInOut, function(alpha)
 		if not zoomState then
 			return
 		end
 		zoomState.Scale = startScale + (targetScale - startScale) * alpha
-		zoomState.X = startX + (targetX - startX) * alpha
-		zoomState.Y = startY + (targetY - startY) * alpha
+		zoomState.FocusX = startX + (focusX - startX) * alpha
+		zoomState.FocusY = startY + (focusY - startY) * alpha
 	end)
 end
 
@@ -162,77 +376,148 @@ local function getPanelFocus(tabObject, targetScale)
 	return focusX, focusY
 end
 
-local function createBar(anchorY)
-	local bar = Instance.new("Frame")
-	bar.BackgroundColor3 = Black
-	bar.BorderSizePixel = 0
-	bar.AnchorPoint = Vector2.new(0, anchorY)
-	bar.Position = UDim2.fromScale(0, anchorY)
-	bar.Size = UDim2.new(1, 0, 0, 0)
-	bar.ZIndex = 1002
-	return bar
+local function getHubFocus()
+	local viewport = getViewport()
+	local scale = math.max(zoomState.Scale, 0.01)
+	local hub = Volt._root:FindFirstChild("Hub")
+	if hub then
+		local center = hub.AbsolutePosition + hub.AbsoluteSize / 2
+		local localCenter = (center - Volt._root.AbsolutePosition) / scale
+		return localCenter.X, localCenter.Y
+	end
+	return zoomState.FocusX, zoomState.FocusY
 end
 
-local function createOverlay()
-	local accent = Volt.Accent
+local function blockInput(enabled)
+	pcall(function()
+		ContextActionService:UnbindAction(BlockActionName)
+	end)
+	if not enabled then
+		return
+	end
+	pcall(function()
+		ContextActionService:BindActionAtPriority(
+			BlockActionName,
+			function()
+				return Enum.ContextActionResult.Sink
+			end,
+			false,
+			Enum.ContextActionPriority.High.Value + 10,
+			Enum.UserInputType.Keyboard,
+			Enum.UserInputType.MouseButton1,
+			Enum.UserInputType.MouseButton2,
+			Enum.UserInputType.MouseButton3,
+			Enum.UserInputType.MouseWheel,
+			Enum.UserInputType.Touch,
+			Enum.UserInputType.Gamepad1
+		)
+	end)
+end
+
+local function createOverlay(digitCount)
 	local logoAsset = resolveAsset(Volt.LogoFile)
+	local primary, secondary = getThemeColors()
+	local primaryHex = primary:ToHex()
 
-	local container = Instance.new("Frame")
-	container.Name = "ShowOffLayer"
-	container.BackgroundTransparency = 1
-	container.BorderSizePixel = 0
-	container.Size = UDim2.fromScale(1, 1)
-	container.ZIndex = 1000
-	container.Parent = Volt._root.Parent
+	local container = makeFrame(Volt._root.Parent, {
+		Name = "ShowOffLayer",
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 1000,
+	})
 
-	local backdrop = Instance.new("Frame")
-	backdrop.Name = "Backdrop"
-	backdrop.BackgroundColor3 = Black
-	backdrop.BackgroundTransparency = 1
-	backdrop.BorderSizePixel = 0
-	backdrop.Size = UDim2.fromScale(1, 1)
-	backdrop.ZIndex = 1001
-	backdrop.Parent = container
+	local blocker = Instance.new("TextButton")
+	blocker.Name = "InputBlocker"
+	blocker.BackgroundTransparency = 1
+	blocker.BorderSizePixel = 0
+	blocker.AutoButtonColor = false
+	blocker.Active = true
+	blocker.Text = ""
+	blocker.Size = UDim2.fromScale(1, 1)
+	blocker.ZIndex = 1001
+	blocker.Parent = container
 
-	local barTop = createBar(0)
-	barTop.Parent = container
-	local barBottom = createBar(1)
-	barBottom.Parent = container
+	local backdrop = makeFrame(container, {
+		Name = "Backdrop",
+		BackgroundColor3 = Black,
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 1002,
+	})
+
+	local topScrim = makeFrame(container, {
+		Name = "TopScrim",
+		BackgroundColor3 = Black,
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 0.24),
+		ZIndex = 1003,
+	})
+	makeGradient(topScrim, 90, {{0, 0.25}, {1, 1}})
+
+	local bottomScrim = makeFrame(container, {
+		Name = "BottomScrim",
+		BackgroundColor3 = Black,
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromScale(1, 0.34),
+		ZIndex = 1003,
+	})
+	makeGradient(bottomScrim, 90, {{0, 1}, {1, 0.12}})
+
+	local barTop = makeFrame(container, {
+		BackgroundColor3 = Black,
+		BackgroundTransparency = 0,
+		Size = UDim2.new(1, 0, 0, 0),
+		ZIndex = 1004,
+	})
+	local barBottom = makeFrame(container, {
+		BackgroundColor3 = Black,
+		BackgroundTransparency = 0,
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, 0),
+		ZIndex = 1004,
+	})
 
 	local title = makeLabel(container, {
 		Name = "Title",
 		AnchorPoint = Vector2.new(0.5, 0),
-		Position = UDim2.new(0.5, 0, 0.1, 0),
+		Position = UDim2.new(0.5, 0, 0.085, 0),
 		Size = UDim2.new(0.8, 0, 0, 56),
 		Text = "",
-		TextSize = 48,
+		TextSize = 44,
 		TextTransparency = 1,
-		ZIndex = 1003,
+		ZIndex = 1006,
 	})
 	local titleStroke = makeStroke(title, 2, 1)
+	local titleLine = makeFrame(container, {
+		Name = "TitleLine",
+		BackgroundColor3 = primary,
+		BackgroundTransparency = 0,
+		AnchorPoint = Vector2.new(0.5, 0),
+		Position = UDim2.new(0.5, 0, 0.085, 62),
+		Size = UDim2.fromOffset(0, 3),
+		ZIndex = 1006,
+	})
 
-	local counterNumber = makeLabel(container, {
-		Name = "CounterNumber",
-		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 0.9, -26),
-		Size = UDim2.new(0.6, 0, 0, 72),
-		Text = "0",
-		TextSize = 64,
-		TextTransparency = 1,
-		ZIndex = 1003,
+	local hudOdometer = createOdometer(container, digitCount, 76, {
+		Name = "HudCounter",
+		Position = UDim2.new(0.5, 0, 0.86, -34),
+		GroupTransparency = 1,
+		ZIndex = 1006,
 	})
-	local counterStroke = makeStroke(counterNumber, 2, 1)
-	local counterCaption = makeLabel(container, {
-		Name = "CounterCaption",
-		AnchorPoint = Vector2.new(0.5, 1),
-		Position = UDim2.new(0.5, 0, 0.9, 0),
-		Size = UDim2.new(0.6, 0, 0, 22),
+	local hudCaption = makeLabel(container, {
+		Name = "HudCaption",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.86, 34),
+		Size = UDim2.new(0.6, 0, 0, 30),
 		Text = spacedText("MODULES"),
-		TextSize = 16,
-		TextColor3 = accent:Lerp(White, 0.4),
+		TextSize = 24,
+		TextColor3 = secondary,
 		TextTransparency = 1,
-		ZIndex = 1003,
+		ZIndex = 1006,
 	})
+	local hudCaptionStroke = makeStroke(hudCaption, 2, 1)
 
 	local introGroup = Instance.new("CanvasGroup")
 	introGroup.Name = "IntroGroup"
@@ -240,128 +525,224 @@ local function createOverlay()
 	introGroup.BorderSizePixel = 0
 	introGroup.Size = UDim2.fromScale(1, 1)
 	introGroup.GroupTransparency = 1
-	introGroup.ZIndex = 1004
+	introGroup.ZIndex = 1010
 	introGroup.Parent = container
 
-	local introContent = Instance.new("Frame")
-	introContent.AnchorPoint = Vector2.new(0.5, 0.5)
-	introContent.Position = UDim2.fromScale(0.5, 0.5)
-	introContent.Size = UDim2.fromScale(1, 1)
-	introContent.BackgroundTransparency = 1
-	introContent.BorderSizePixel = 0
-	introContent.ZIndex = 1005
-	introContent.Parent = introGroup
-
+	local introContent = makeFrame(introGroup, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 1010,
+	})
 	local introScale = Instance.new("UIScale")
 	introScale.Parent = introContent
 
-	local glow = Instance.new("ImageLabel")
-	glow.Name = "Glow"
-	glow.BackgroundTransparency = 1
-	glow.AnchorPoint = Vector2.new(0.5, 0.5)
-	glow.Position = UDim2.fromScale(0.5, 0.3)
-	glow.Size = UDim2.fromOffset(190, 190)
-	glow.Image = logoAsset or ""
-	glow.ImageColor3 = accent
-	glow.ImageTransparency = 0.62
-	glow.ScaleType = Enum.ScaleType.Fit
-	glow.ZIndex = 1005
-	glow.Parent = introContent
+	local particles = {}
+	for index = 1, ParticleCount do
+		local size = math.random(2, 4)
+		local dot = makeFrame(introContent, {
+			BackgroundColor3 = primary,
+			BackgroundTransparency = 0.55 + math.random() * 0.35,
+			Size = UDim2.fromOffset(size, size),
+			ZIndex = 1010,
+		})
+		local dotCorner = Instance.new("UICorner")
+		dotCorner.CornerRadius = UDim.new(1, 0)
+		dotCorner.Parent = dot
+		table.insert(particles, {
+			Frame = dot,
+			X = math.random(),
+			Y = math.random(),
+			Speed = 0.02 + math.random() * 0.05,
+			Phase = math.random() * 6.28,
+		})
+	end
 
-	local logo = Instance.new("ImageLabel")
-	logo.Name = "Logo"
-	logo.BackgroundTransparency = 1
-	logo.AnchorPoint = Vector2.new(0.5, 0.5)
-	logo.Position = UDim2.fromScale(0.5, 0.3)
-	logo.Size = UDim2.fromOffset(140, 140)
-	logo.Image = logoAsset or ""
-	logo.ImageColor3 = accent
-	logo.ScaleType = Enum.ScaleType.Fit
-	logo.ZIndex = 1006
-	logo.Parent = introContent
-
-	local headline = makeLabel(introContent, {
-		Name = "Headline",
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.49),
-		Size = UDim2.new(0.9, 0, 0, 100),
-		Text = "0",
-		TextSize = 96,
-		TextColor3 = accent,
-		ZIndex = 1006,
+	local mark = createMark(introContent, logoAsset, {
+		Name = "Mark",
+		Position = UDim2.new(0.5, 0, 0.5, -150),
+		Size = UDim2.fromOffset(600, 141),
+		ZIndex = 1011,
 	})
-	local caption = makeLabel(introContent, {
+
+	local line = makeFrame(introContent, {
+		Name = "Line",
+		BackgroundColor3 = primary,
+		BackgroundTransparency = 0,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, -52),
+		Size = UDim2.fromOffset(0, 2),
+		ZIndex = 1011,
+	})
+	makeGradient(line, 0, {{0, 1}, {0.25, 0}, {0.75, 0}, {1, 1}})
+
+	local introDetails = Instance.new("CanvasGroup")
+	introDetails.Name = "IntroDetails"
+	introDetails.BackgroundTransparency = 1
+	introDetails.BorderSizePixel = 0
+	introDetails.Size = UDim2.fromScale(1, 1)
+	introDetails.GroupTransparency = 1
+	introDetails.ZIndex = 1011
+	introDetails.Parent = introContent
+
+	local introSubtitle = makeLabel(introDetails, {
+		Name = "Subtitle",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, -12),
+		Size = UDim2.new(0.9, 0, 0, 36),
+		RichText = true,
+		Text = string.format(
+			'Volt for <font color="#%s">%s</font>',
+			primaryHex,
+			escapeRichText(getGameName())
+		),
+		TextSize = 28,
+		Font = Volt.Theme.FontMed,
+		TextColor3 = Color3.fromRGB(215, 218, 230),
+		ZIndex = 1012,
+	})
+	local introOdometer = createOdometer(introDetails, digitCount, 92, {
+		Name = "IntroCounter",
+		Position = UDim2.new(0.5, 0, 0.5, 84),
+		ZIndex = 1012,
+	})
+	local introCaption = makeLabel(introDetails, {
 		Name = "Caption",
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.61),
-		Size = UDim2.new(0.9, 0, 0, 56),
-		Text = "",
-		TextSize = 44,
-		ZIndex = 1006,
+		Position = UDim2.new(0.5, 0, 0.5, 158),
+		Size = UDim2.new(0.9, 0, 0, 34),
+		Text = spacedText("MODULES"),
+		TextSize = 26,
+		TextColor3 = secondary,
+		ZIndex = 1012,
 	})
 
-	local pill = Instance.new("Frame")
-	pill.Name = "Pill"
-	pill.AnchorPoint = Vector2.new(0.5, 0.5)
-	pill.Position = UDim2.fromScale(0.5, 0.72)
-	pill.AutomaticSize = Enum.AutomaticSize.X
-	pill.Size = UDim2.fromOffset(0, 34)
-	pill.BackgroundTransparency = 1
-	pill.BorderSizePixel = 0
-	pill.ZIndex = 1006
-	pill.Parent = introContent
+	local outroDetails = Instance.new("CanvasGroup")
+	outroDetails.Name = "OutroDetails"
+	outroDetails.BackgroundTransparency = 1
+	outroDetails.BorderSizePixel = 0
+	outroDetails.Size = UDim2.fromScale(1, 1)
+	outroDetails.GroupTransparency = 1
+	outroDetails.Visible = false
+	outroDetails.ZIndex = 1011
+	outroDetails.Parent = introContent
+
+	local outroCredit = makeLabel(outroDetails, {
+		Name = "Credit",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, -12),
+		Size = UDim2.new(0.9, 0, 0, 36),
+		RichText = true,
+		Text = "",
+		TextSize = 28,
+		Font = Volt.Theme.FontMed,
+		TextColor3 = Color3.fromRGB(215, 218, 230),
+		ZIndex = 1012,
+	})
+	local outroPill = makeFrame(outroDetails, {
+		Name = "Pill",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0.5, 0, 0.5, 78),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.fromOffset(0, 46),
+		ZIndex = 1012,
+	})
 	local pillCorner = Instance.new("UICorner")
-	pillCorner.CornerRadius = UDim.new(0, 17)
-	pillCorner.Parent = pill
+	pillCorner.CornerRadius = UDim.new(0, 23)
+	pillCorner.Parent = outroPill
 	local pillPadding = Instance.new("UIPadding")
-	pillPadding.PaddingLeft = UDim.new(0, 18)
-	pillPadding.PaddingRight = UDim.new(0, 18)
-	pillPadding.Parent = pill
-	makeStroke(pill, 1.5, 0.25, accent)
-	local pillLabel = makeLabel(pill, {
+	pillPadding.PaddingLeft = UDim.new(0, 28)
+	pillPadding.PaddingRight = UDim.new(0, 28)
+	pillPadding.Parent = outroPill
+	local pillStroke = makeStroke(outroPill, 2, 0.15, primary)
+	local pillLabel = makeLabel(outroPill, {
 		Name = "PillLabel",
 		AutomaticSize = Enum.AutomaticSize.X,
 		Size = UDim2.new(0, 0, 1, 0),
 		Text = "",
-		TextSize = 16,
-		Font = Volt.Theme.FontMed,
-		ZIndex = 1007,
+		TextSize = 24,
+		ZIndex = 1013,
 	})
 
 	local connections = {}
-	table.insert(connections, RunService.RenderStepped:Connect(function()
+
+	table.insert(connections, RunService.RenderStepped:Connect(function(deltaTime)
 		applyCamera()
-		local pulse = math.sin(os.clock() * 2.4)
-		glow.ImageTransparency = 0.62 + pulse * 0.1
-		glow.Size = UDim2.fromOffset(190 + pulse * 10, 190 + pulse * 10)
+		local currentPrimary, currentSecondary = getThemeColors()
+		local pulse = math.sin(os.clock() * 2.2)
+		mark.BaseGradient.Color = ColorSequence.new(currentPrimary, currentSecondary)
+		setLayerColor(mark.Glow, currentPrimary)
+		setLayerColor(mark.GlowOuter, currentPrimary)
+		setLayerTransparency(mark.Glow, 0.8 + pulse * 0.05)
+		setLayerTransparency(mark.GlowOuter, 0.9 + pulse * 0.04)
+		line.BackgroundColor3 = currentPrimary
+		titleLine.BackgroundColor3 = currentPrimary
+		pillStroke.Color = currentPrimary
+		introCaption.TextColor3 = currentSecondary
+		hudCaption.TextColor3 = currentSecondary
+		if introGroup.GroupTransparency < 1 then
+			for _, particle in ipairs(particles) do
+				particle.Y = particle.Y - particle.Speed * deltaTime
+				if particle.Y < -0.02 then
+					particle.Y = 1.02
+					particle.X = math.random()
+				end
+				particle.Frame.BackgroundColor3 = currentPrimary
+				particle.Frame.Position = UDim2.fromScale(
+					particle.X + math.sin(os.clock() * 0.7 + particle.Phase) * 0.01,
+					particle.Y
+				)
+			end
+		end
+	end))
+
+	table.insert(connections, UserInputService.InputBegan:Connect(function(input)
+		if input.KeyCode == Enum.KeyCode.Backspace and showOff.Enabled then
+			showOff:SetEnabled(false)
+		end
 	end))
 
 	overlay = {
 		Container = container,
 		Backdrop = backdrop,
+		TopScrim = topScrim,
+		BottomScrim = bottomScrim,
 		BarTop = barTop,
 		BarBottom = barBottom,
 		Title = title,
 		TitleStroke = titleStroke,
-		CounterNumber = counterNumber,
-		CounterStroke = counterStroke,
-		CounterCaption = counterCaption,
+		TitleLine = titleLine,
+		HudOdometer = hudOdometer,
+		HudCaption = hudCaption,
+		HudCaptionStroke = hudCaptionStroke,
 		IntroGroup = introGroup,
 		IntroScale = introScale,
-		IntroLogo = logo,
-		IntroHeadline = headline,
-		IntroCaption = caption,
-		IntroPill = pill,
-		IntroPillLabel = pillLabel,
+		Mark = mark,
+		Line = line,
+		IntroDetails = introDetails,
+		IntroOdometer = introOdometer,
+		OutroDetails = outroDetails,
+		OutroCredit = outroCredit,
+		OutroPillLabel = pillLabel,
 		Connections = connections,
 	}
 end
 
 local function setBars(visible)
-	local info = TweenInfo.new(0.6, Quint, EaseOut)
-	local size = UDim2.new(1, 0, visible and 0.075 or 0, 0)
+	local info = TweenInfo.new(0.7, Quint, EaseOut)
+	local size = UDim2.new(1, 0, visible and 0.07 or 0, 0)
 	TweenService:Create(overlay.BarTop, info, {Size = size}):Play()
 	TweenService:Create(overlay.BarBottom, info, {Size = size}):Play()
+end
+
+local function setHud(visible)
+	local info = TweenInfo.new(0.6, Quint, EaseOut)
+	local transparency = visible and 0 or 1
+	TweenService:Create(overlay.TopScrim, info, {BackgroundTransparency = transparency}):Play()
+	TweenService:Create(overlay.BottomScrim, info, {BackgroundTransparency = transparency}):Play()
+	TweenService:Create(overlay.HudOdometer.Group, info, {GroupTransparency = transparency}):Play()
+	TweenService:Create(overlay.HudCaption, info, {TextTransparency = transparency}):Play()
+	TweenService:Create(overlay.HudCaptionStroke, info, {Transparency = visible and 0.6 or 1}):Play()
 end
 
 local function setTitle(text)
@@ -369,44 +750,42 @@ local function setTitle(text)
 	label.Text = text
 	label.TextTransparency = 1
 	overlay.TitleStroke.Transparency = 1
-	label.Position = UDim2.new(0.5, 0, 0.1, 18)
-	local info = TweenInfo.new(0.45, Quint, EaseOut)
-	TweenService:Create(label, info, {TextTransparency = 0, Position = UDim2.new(0.5, 0, 0.1, 0)}):Play()
+	label.Position = UDim2.new(0.5, 0, 0.085, 16)
+	overlay.TitleLine.Size = UDim2.fromOffset(0, 3)
+	local info = TweenInfo.new(0.5, Quint, EaseOut)
+	TweenService:Create(label, info, {TextTransparency = 0, Position = UDim2.new(0.5, 0, 0.085, 0)}):Play()
 	TweenService:Create(overlay.TitleStroke, info, {Transparency = 0.55}):Play()
+	TweenService:Create(overlay.TitleLine, info, {Size = UDim2.fromOffset(150, 3)}):Play()
 end
 
 local function hideTitle()
-	local info = TweenInfo.new(0.3, Quint, EaseOut)
+	local info = TweenInfo.new(0.35, Quint, EaseOut)
 	TweenService:Create(overlay.Title, info, {TextTransparency = 1}):Play()
 	TweenService:Create(overlay.TitleStroke, info, {Transparency = 1}):Play()
-end
-
-local function setCounterVisible(visible)
-	local info = TweenInfo.new(0.5, Quint, EaseOut)
-	TweenService:Create(overlay.CounterNumber, info, {TextTransparency = visible and 0 or 1}):Play()
-	TweenService:Create(overlay.CounterCaption, info, {TextTransparency = visible and 0 or 1}):Play()
-	TweenService:Create(overlay.CounterStroke, info, {Transparency = visible and 0.55 or 1}):Play()
-end
-
-local function setIntroContent(headline, headlineColor, caption, pillText)
-	overlay.IntroHeadline.Text = headline
-	overlay.IntroHeadline.TextColor3 = headlineColor
-	overlay.IntroCaption.Text = caption
-	overlay.IntroPillLabel.Text = pillText
-	overlay.IntroPill.Visible = pillText ~= ""
+	TweenService:Create(overlay.TitleLine, info, {Size = UDim2.fromOffset(0, 3)}):Play()
 end
 
 local function fadeIntro(token, visible, seconds)
 	local startTransparency = visible and 1 or overlay.IntroGroup.GroupTransparency
 	local targetTransparency = visible and 0 or 1
-	local startScale = visible and 0.86 or overlay.IntroScale.Scale
-	local targetScale = visible and 1 or 1.06
+	local startScale = visible and 0.9 or overlay.IntroScale.Scale
+	local targetScale = visible and 1 or 1.05
 	return animate(token, seconds, Quint, EaseOut, function(alpha)
 		if not overlay then
 			return
 		end
 		overlay.IntroGroup.GroupTransparency = startTransparency + (targetTransparency - startTransparency) * alpha
 		overlay.IntroScale.Scale = startScale + (targetScale - startScale) * alpha
+	end)
+end
+
+local function fadeDetails(token, group, visible, seconds)
+	return animate(token, seconds, Quint, EaseOut, function(alpha)
+		if not overlay then
+			return
+		end
+		group.GroupTransparency = visible and (1 - alpha) or alpha
+		group.Position = UDim2.fromOffset(0, visible and 18 * (1 - alpha) or -10 * alpha)
 	end)
 end
 
@@ -420,9 +799,33 @@ local function fadeBackdrop(token, targetTransparency, seconds)
 	end)
 end
 
-local function countLabel(token, label, fromValue, toValue, seconds)
-	return animate(token, seconds, Quad, EaseOut, function(alpha)
-		label.Text = tostring(math.floor(fromValue + (toValue - fromValue) * alpha + 0.5))
+local function growLine(token, seconds)
+	return animate(token, seconds, Quint, EaseOut, function(alpha)
+		if overlay then
+			overlay.Line.Size = UDim2.fromOffset(LineWidth * alpha, 2)
+		end
+	end)
+end
+
+local function playShine(token)
+	return animate(token, 1.2, Quint, EaseInOut, function(alpha)
+		if overlay then
+			overlay.Mark.ShineGradient.Offset = Vector2.new(-1.3 + 2.6 * alpha, 0)
+		end
+	end)
+end
+
+local function rollOdometer(token, odometer, fromValue, toValue, seconds)
+	return animate(token, seconds, Quint, EaseOut, function(alpha)
+		odometer:Set(fromValue + (toValue - fromValue) * alpha)
+	end)
+end
+
+local function punchIntro(token)
+	return animate(token, 0.45, Sine, EaseInOut, function(alpha)
+		if overlay then
+			overlay.IntroScale.Scale = 1 + 0.045 * math.sin(alpha * math.pi)
+		end
 	end)
 end
 
@@ -564,6 +967,78 @@ local function holdOnPanel(token, tabObject)
 	end)
 end
 
+local function playIntro(token, totalModules)
+	overlay.IntroDetails.Visible = true
+	overlay.IntroOdometer:Set(0)
+	if not fadeIntro(token, true, 0.9) then
+		return false
+	end
+	task.spawn(growLine, token, 1.0)
+	task.spawn(function()
+		if pause(token, 0.4) then
+			playShine(token)
+		end
+	end)
+	if not pause(token, 0.5) then
+		return false
+	end
+	task.spawn(fadeDetails, token, overlay.IntroDetails, true, 0.8)
+	if not rollOdometer(token, overlay.IntroOdometer, 0, totalModules, 2.6) then
+		return false
+	end
+	task.spawn(punchIntro, token)
+	task.spawn(playShine, token)
+	if not pause(token, 1.5) then
+		return false
+	end
+	return fadeIntro(token, false, 0.6)
+end
+
+local function playOutro(token)
+	local credit = tostring(getOption("Credit"))
+	local website = tostring(getOption("Website"))
+	local primary = getThemeColors()
+	local lead, highlight = credit:match("^(.-%s)(%S+)$")
+	if lead then
+		overlay.OutroCredit.Text = string.format(
+			'%s<font color="#%s"><b>%s</b></font>',
+			escapeRichText(lead),
+			primary:ToHex(),
+			escapeRichText(highlight)
+		)
+	else
+		overlay.OutroCredit.Text = escapeRichText(credit)
+	end
+	overlay.OutroPillLabel.Text = website
+	overlay.IntroDetails.Visible = false
+	overlay.OutroDetails.Visible = true
+	overlay.OutroDetails.GroupTransparency = 1
+	overlay.Line.Size = UDim2.fromOffset(0, 2)
+	overlay.Mark.ShineGradient.Offset = Vector2.new(-1.3, 0)
+
+	if not fadeIntro(token, true, 0.9) then
+		return false
+	end
+	task.spawn(growLine, token, 1.0)
+	task.spawn(function()
+		if pause(token, 0.3) then
+			playShine(token)
+		end
+	end)
+	if not pause(token, 0.5) then
+		return false
+	end
+	task.spawn(fadeDetails, token, overlay.OutroDetails, true, 0.8)
+	if not pause(token, 1.7) then
+		return false
+	end
+	task.spawn(playShine, token)
+	if not pause(token, 1.6) then
+		return false
+	end
+	return fadeIntro(token, false, 0.7)
+end
+
 local function cleanup()
 	for index = #restoreActions, 1, -1 do
 		pcall(restoreActions[index])
@@ -575,12 +1050,18 @@ local function cleanup()
 			Window:CloseHub()
 		end)
 	end
+	blockInput(false)
 	if overlay then
 		for _, connection in ipairs(overlay.Connections) do
 			connection:Disconnect()
 		end
 		overlay.Container:Destroy()
 		overlay = nil
+		if Volt.Visible then
+			pcall(function()
+				Volt:Toggle(false)
+			end)
+		end
 	end
 	if zoomState then
 		pcall(restoreCamera)
@@ -588,6 +1069,10 @@ local function cleanup()
 	if savedNotificationsEnabled ~= nil then
 		Volt.NotificationsEnabled = savedNotificationsEnabled
 		savedNotificationsEnabled = nil
+	end
+	if savedMenuKey ~= nil then
+		Volt.MenuKey = savedMenuKey
+		savedMenuKey = nil
 	end
 end
 
@@ -607,29 +1092,24 @@ local function runShow(token)
 	if getOption("Mute Notifications") then
 		Volt.NotificationsEnabled = false
 	end
+	savedMenuKey = Volt.MenuKey
+	Volt.MenuKey = Enum.KeyCode.Unknown
 
-	zoomState = {Scale = Volt:_effectiveScale(), X = 0, Y = 0}
-	createOverlay()
+	local viewport = getViewport()
+	local baseScale = Volt:_effectiveScale()
+	local centerX = viewport.X / (2 * baseScale)
+	local centerY = viewport.Y / (2 * baseScale)
+	zoomState = {Scale = baseScale, FocusX = centerX, FocusY = centerY}
 
-	if not fadeBackdrop(token, 0, 0.3) then
+	createOverlay(#tostring(totalModules))
+	blockInput(true)
+
+	if not fadeBackdrop(token, 0, 0.35) then
 		return
 	end
 
 	if getOption("Intro") then
-		setIntroContent("0", Volt.Accent, "modules.", getOption("Tagline"))
-		if not fadeIntro(token, true, 0.8) then
-			return
-		end
-		pcall(function()
-			Volt:Shine(overlay.IntroLogo, {Duration = 1.1})
-		end)
-		if not countLabel(token, overlay.IntroHeadline, 0, totalModules, 1.6) then
-			return
-		end
-		if not pause(token, 1.1) then
-			return
-		end
-		if not fadeIntro(token, false, 0.5) then
+		if not playIntro(token, totalModules) then
 			return
 		end
 	end
@@ -651,8 +1131,8 @@ local function runShow(token)
 	if getOption("Cinematic Bars") then
 		setBars(true)
 	end
-	overlay.CounterNumber.Text = "0"
-	setCounterVisible(true)
+	overlay.HudOdometer:Set(0)
+	setHud(true)
 	if not pause(token, 0.9) then
 		return
 	end
@@ -664,9 +1144,9 @@ local function runShow(token)
 		local focusX, focusY = getPanelFocus(tabObject, zoomScale)
 		local previousCount = runningCount
 		runningCount = runningCount + countModules(tabObject)
-		setTitle(string.upper(tabObject.Name))
-		task.spawn(countLabel, token, overlay.CounterNumber, previousCount, runningCount, 1.1)
-		if not zoomTo(token, focusX, focusY, zoomScale, 1.1, Quint, EaseInOut) then
+		setTitle(spacedText(string.upper(tabObject.Name)))
+		task.spawn(rollOdometer, token, overlay.HudOdometer, previousCount, runningCount, 1.3)
+		if not zoomTo(token, focusX, focusY, zoomScale, 1.2, Quint, EaseInOut) then
 			return
 		end
 
@@ -697,34 +1177,46 @@ local function runShow(token)
 	end
 
 	hideTitle()
-	local baseScale = Volt:_effectiveScale()
-	local viewport = getViewport()
-	local centerX = viewport.X / (2 * baseScale)
-	local centerY = viewport.Y / (2 * baseScale)
-	if not zoomTo(token, centerX, centerY, baseScale, 1.0, Quint, EaseInOut) then
+	if not zoomTo(token, centerX, centerY, baseScale, 1.1, Quint, EaseInOut) then
 		return
 	end
 
-	if getOption("Show Settings") then
-		setTitle("SETTINGS")
-		Window:OpenHub("Settings")
-		hubOpened = true
-		if not zoomTo(token, centerX, centerY, baseScale * 1.25, 1.4, Sine, EaseInOut) then
-			return
+	if getOption("Show Hub Pages") then
+		local selected = getOption("Hub Pages")
+		local pages = {}
+		for _, pageName in ipairs(HubPageOrder) do
+			if table.find(selected, pageName) then
+				table.insert(pages, pageName)
+			end
 		end
-		if not pause(token, 0.9) then
-			return
-		end
-		setTitle("PROFILES")
-		Window:OpenHub("Account")
-		if not pause(token, 1.6) then
-			return
-		end
-		hideTitle()
-		Window:CloseHub()
-		hubOpened = false
-		if not zoomTo(token, centerX, centerY, baseScale, 1.0, Quint, EaseInOut) then
-			return
+		if #pages > 0 then
+			Window:OpenHub(pages[1])
+			hubOpened = true
+			setTitle(spacedText(string.upper(pages[1])))
+			if not pause(token, 0.9) then
+				return
+			end
+			local hubScale = math.max(baseScale, math.min(baseScale * 1.3, viewport.X * 0.82 / 760))
+			local hubX, hubY = getHubFocus()
+			if not zoomTo(token, hubX, hubY, hubScale, 1.2, Quint, EaseInOut) then
+				return
+			end
+			if not pause(token, 1.4) then
+				return
+			end
+			for index = 2, #pages do
+				setTitle(spacedText(string.upper(pages[index])))
+				Window:OpenHub(pages[index])
+				if not pause(token, 1.7) then
+					return
+				end
+			end
+			hideTitle()
+			Window:CloseHub()
+			hubOpened = false
+			if not zoomTo(token, centerX, centerY, baseScale, 1.1, Quint, EaseInOut) then
+				return
+			end
 		end
 	end
 
@@ -733,27 +1225,17 @@ local function runShow(token)
 	end
 
 	setBars(false)
-	setCounterVisible(false)
+	setHud(false)
 
 	if getOption("Outro") then
 		if not fadeBackdrop(token, 0, 0.8) then
 			return
 		end
 		Volt:Toggle(false)
-		setIntroContent(getOption("Title"), White, spacedText(string.upper(getOption("Outro Text"))), getOption("Tagline"))
-		if not fadeIntro(token, true, 0.8) then
+		if not playOutro(token) then
 			return
 		end
-		pcall(function()
-			Volt:Shine(overlay.IntroLogo, {Duration = 1.1})
-		end)
-		if not pause(token, 2.6) then
-			return
-		end
-		if not fadeIntro(token, false, 0.6) then
-			return
-		end
-		fadeBackdrop(token, 1, 0.5)
+		fadeBackdrop(token, 1, 0.6)
 	else
 		Volt:Toggle(false)
 		pause(token, 0.5)
@@ -770,8 +1252,8 @@ local function finish(token)
 end
 
 showOff = tab:CreateModule({
-	Name = "ShowOff",
-	Description = "Cinematic showcase of the whole client",
+	Name = "ShowOff2",
+	Description = "Cinematic VOLT showcase. Press Backspace to stop it",
 	Default = false,
 	HideFromArraylist = true,
 	NoAlert = true,
@@ -797,13 +1279,13 @@ showOff:AddHeader({Name = "Show"})
 
 showOff:AddToggle({
 	Name = "Intro",
-	Description = "Logo and module counter before the menu opens",
+	Description = "VOLT logo, game name and animated module counter",
 	Default = true,
 })
 
 showOff:AddToggle({
 	Name = "Outro",
-	Description = "Logo end card after the tour",
+	Description = "Big VOLT end card with credit and website",
 	Default = true,
 })
 
@@ -814,15 +1296,22 @@ showOff:AddToggle({
 })
 
 showOff:AddToggle({
-	Name = "Show Settings",
-	Description = "Also tours the Settings and Profiles pages",
+	Name = "Mute Notifications",
+	Description = "Hides notifications while the show runs",
 	Default = true,
 })
 
 showOff:AddToggle({
-	Name = "Mute Notifications",
-	Description = "Hides notifications while the show runs",
+	Name = "Show Hub Pages",
+	Description = "Tours the pages of the side menu after the tabs",
 	Default = true,
+})
+
+showOff:AddMultiDropdown({
+	Name = "Hub Pages",
+	Description = "Account shows your user ids, so it is off by default",
+	Options = {"Account", "Profiles", "Friends", "Blacklist", "Legit", "Overlays", "Settings"},
+	Default = {"Profiles", "Legit", "Overlays", "Settings"},
 })
 
 showOff:AddHeader({Name = "Modules"})
@@ -889,27 +1378,20 @@ showOff:AddSlider({
 	Suffix = "s",
 })
 
-showOff:AddHeader({Name = "Text"})
+showOff:AddHeader({Name = "End Card"})
 
 showOff:AddTextBox({
-	Name = "Title",
-	Description = "Big name on the end card",
-	Default = "VOLT",
-	Placeholder = "Title...",
+	Name = "Credit",
+	Description = "The last word is highlighted in the theme color",
+	Default = "Powered by vNico",
+	Placeholder = "Credit...",
 })
 
 showOff:AddTextBox({
-	Name = "Tagline",
-	Description = "Small text inside the pill",
-	Default = "private client",
-	Placeholder = "Tagline...",
-})
-
-showOff:AddTextBox({
-	Name = "Outro Text",
-	Description = "Line under the title on the end card",
-	Default = "Whitelisted access",
-	Placeholder = "Outro text...",
+	Name = "Website",
+	Description = "Shown in the pill on the end card",
+	Default = "getvolt.cc",
+	Placeholder = "Website...",
 })
 
 Volt:OnUnload(function()
